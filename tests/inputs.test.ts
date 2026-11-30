@@ -119,7 +119,12 @@ describe('public inputs', () => {
     { 'vally-version': '^0.19.0' }, { 'vally-version': '0.19.0-beta.1' }, { 'vally-version': 'file:/tmp/x' },
     { 'artifact-retention-days': '91' }, { 'artifact-retention-days': '0' },
     { 'report-id': '../unsafe' }, { suite: 'bad\0name' },
+    { 'source-workflow': 'ci.yml' }, { 'source-workflow': '.github/workflows/../ci.yml' },
   ])('rejects malformed values %j', (values) => expect(() => parseValues(values)).toThrow());
+  it.each(['.github/workflows/CI checks.yml', '.github/workflows/Évals 测试.yaml'])(
+    'accepts a literal source workflow path %s',
+    (sourceWorkflow) => expect(parseValues({ 'source-workflow': sourceWorkflow }).sourceWorkflow).toBe(sourceWorkflow),
+  );
   it('keeps the metadata input contract in sync with the parser', async () => {
     const action = parse(await readFile('action.yml', 'utf8')) as {
       inputs: Record<string, { default?: unknown }>;

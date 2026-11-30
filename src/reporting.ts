@@ -1,3 +1,6 @@
+import { isDeepStrictEqual } from 'node:util';
+import type { WorkflowRunSource } from './workflow-run.js';
+
 export type Count =
   | { kind: 'exact'; value: number; unit: string }
   | { kind: 'bounded'; minimum: number; maximum: number; unit: string; reason: string }
@@ -47,6 +50,7 @@ export interface Report {
   outcome: 'error' | 'not-run' | 'planned' | 'validated' | 'passed' | 'failed' | 'cancelled';
   completeness: 'complete' | 'partial' | 'unknown';
   revision: string;
+  source?: WorkflowRunSource;
   category: 'configuration' | 'execution' | 'evidence' | 'dependency' | 'policy' | 'none';
   code: string;
   executed?: number;
@@ -65,6 +69,7 @@ export interface ReportExpectation {
   workflowRunId: number;
   workflowRunAttempt: number;
   revision: string;
+  source?: WorkflowRunSource;
 }
 
 export function escapeMarkdown(value: string): string {
@@ -539,6 +544,13 @@ export function renderRunDiagnostics(report: Report): string {
     `| Command | ${escapeMarkdown(report.command)} |\n` +
     `| Plan completeness | ${report.completeness} |\n` +
     `| Revision | ${escapeMarkdown(report.revision)} |\n` +
+    (report.source ? `| Trusted workflow revision | ${report.source.trustedWorkflowSha} |\n` +
+      `| Source workflow | ${escapeMarkdown(report.source.workflow)} (run ${report.source.runId}, attempt ${report.source.attempt}) |\n` +
+      `| Source head | ${report.source.head} |\n` +
+      (report.source.pullNumber ? `| Source PR | #${report.source.pullNumber} |\n` : '') +
+      // A recorded base is verified only as the first parent of a known merge revision.
+      (report.revision !== 'unknown' && report.source.baseRef && report.source.base
+        ? `| Verified base | ${escapeMarkdown(report.source.baseRef)} at ${report.source.base} |\n` : '') : '') +
     `| Category | ${report.category} |\n` +
     `| Diagnostic | ${escapeMarkdown(report.code)} |\n` +
     `| Executed | ${report.executed ?? 'unknown'} |\n` +
@@ -567,6 +579,7 @@ export function structuredReport(report: Report): string {
     ...(report.suite ? { suite: report.suite } : {}),
     command: report.command, outcome: report.outcome, completeness: report.completeness,
     revision: report.revision, category: report.category, code: report.code,
+    ...(report.source && { source: report.source }),
     ...(report.executed !== undefined ? { executed: report.executed } : {}),
     ...(report.passed !== undefined ? { passed: report.passed } : {}),
     ...(report.failed !== undefined ? { failed: report.failed } : {}),
@@ -624,6 +637,31 @@ function positive(value: unknown, name: string): number {
   return result;
 }
 
+function workflowRunSource(value: unknown): WorkflowRunSource {
+  const raw = record(value);
+  const allowed = new Set(['workflow', 'runId', 'attempt', 'head', 'pullNumber', 'baseRef', 'base', 'trustedWorkflowSha']);
+  if (Object.keys(raw).some((key) => !allowed.has(key))) throw new Error('Invalid structured report source.');
+  const source: WorkflowRunSource = {
+    workflow: string(raw.workflow, 'source.workflow', /^\.github\/workflows\/[^/\\]+\.ya?ml$/u),
+    runId: positive(raw.runId, 'source.runId'),
+    attempt: positive(raw.attempt, 'source.attempt'),
+    head: string(raw.head, 'source.head', /^[a-f0-9]{40}$/),
+    trustedWorkflowSha: string(raw.trustedWorkflowSha, 'source.trustedWorkflowSha', /^[a-f0-9]{40}$/),
+  };
+  const pullNumber = raw.pullNumber === undefined ? undefined : positive(raw.pullNumber, 'source.pullNumber');
+  const baseRef = raw.baseRef === undefined ? undefined : string(raw.baseRef, 'source.baseRef');
+  const base = raw.base === undefined ? undefined : string(raw.base, 'source.base', /^[a-f0-9]{40}$/);
+  if ((pullNumber !== undefined) !== (baseRef !== undefined) || (pullNumber !== undefined) !== (base !== undefined)) {
+    throw new Error('Invalid structured report source.');
+  }
+  if (pullNumber !== undefined && baseRef !== undefined && base !== undefined) {
+    source.pullNumber = pullNumber;
+    source.baseRef = baseRef;
+    source.base = base;
+  }
+  return source;
+}
+
 function unitScore(value: unknown, name: string): number {
   if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > 1) {
     throw new Error(`Invalid structured report ${name}.`);
@@ -662,7 +700,7 @@ export function parseStructuredReport(text: string, expected: ReportExpectation)
   const allowed = new Set([
     'schemaVersion', 'reportId', 'repository', 'workflowRunId', 'workflowRunAttempt', 'sourceJob', 'selection',
     'command', 'outcome', 'completeness', 'revision', 'category', 'code', 'executed', 'passed', 'failed',
-    'turns', 'durationMs', 'tokens', 'engine', 'nativeRunId', 'groups', 'suite',
+    'turns', 'durationMs', 'tokens', 'engine', 'nativeRunId', 'groups', 'suite', 'source',
   ]);
   if (Object.keys(raw).some((key) => !allowed.has(key))) throw new Error('Structured report contains unsupported fields.');
   if (raw.schemaVersion !== 2) throw new Error('Unsupported Evals Action structured report version.');
@@ -670,11 +708,20 @@ export function parseStructuredReport(text: string, expected: ReportExpectation)
   const repository = string(raw.repository, 'repository', /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/);
   const workflowRunId = positive(raw.workflowRunId, 'workflowRunId');
   const workflowRunAttempt = positive(raw.workflowRunAttempt, 'workflowRunAttempt');
-  const revision = string(raw.revision, 'revision', /^[a-f0-9]{40}$/);
+  const revision = string(raw.revision, 'revision', /^(?:[a-f0-9]{40}|unknown)$/);
+  const source = raw.source === undefined ? undefined : workflowRunSource(raw.source);
+  const missingSourceForEarlyError = revision === 'unknown' && raw.outcome === 'error' && source === undefined;
+  const sourceMatches = source === undefined
+    ? expected.source === undefined
+    : expected.source !== undefined &&
+      (source.pullNumber !== undefined) === (expected.source.pullNumber !== undefined) &&
+      Object.entries(expected.source).every(([key, value]) =>
+        isDeepStrictEqual(source[key as keyof WorkflowRunSource], value));
   if (!(typeof expected.reportId === 'string' ? reportId === expected.reportId : expected.reportId.includes(reportId)) ||
       repository !== expected.repository ||
       workflowRunId !== expected.workflowRunId || workflowRunAttempt !== expected.workflowRunAttempt ||
-      revision !== expected.revision) {
+      (expected.revision !== 'unknown' && revision !== 'unknown' && revision !== expected.revision) ||
+      (!missingSourceForEarlyError && !sourceMatches)) {
     throw new Error('Structured report identity does not match the current workflow.');
   }
   const command = string(raw.command, 'command');
@@ -686,6 +733,9 @@ export function parseStructuredReport(text: string, expected: ReportExpectation)
   const outcomes: Report['outcome'][] = ['error', 'not-run', 'validated', 'passed', 'failed', 'cancelled'];
   const outcome = string(raw.outcome, 'outcome') as Report['outcome'];
   if (!outcomes.includes(outcome)) throw new Error('Invalid structured report outcome.');
+  if (revision === 'unknown' && outcome !== 'error') {
+    throw new Error('A non-error structured report requires a checkout revision.');
+  }
   const completeness = string(raw.completeness, 'completeness') as Report['completeness'];
   if (!['complete', 'partial', 'unknown'].includes(completeness)) throw new Error('Invalid structured report completeness.');
   const category = string(raw.category, 'category') as Report['category'];
@@ -817,12 +867,17 @@ export function parseStructuredReport(text: string, expected: ReportExpectation)
   } else if (outcome === 'passed' || outcome === 'failed' || outcome === 'not-run') {
     throw new Error('Terminal native outcomes require group evidence.');
   }
+  if (revision === 'unknown' && (engine !== undefined || raw.nativeRunId !== undefined ||
+      (groups?.length ?? 0) > 0 || [executed, passed, failed].some((value) => value !== undefined && value > 0))) {
+    throw new Error('Native evidence requires a checkout revision.');
+  }
   return {
     schemaVersion: 2, reportId, repository, workflowRunId, workflowRunAttempt,
     sourceJob: string(raw.sourceJob, 'sourceJob', /^[A-Za-z0-9_.-]+$/),
     selection: string(raw.selection, 'selection', /^[a-f0-9]{64}$/),
     ...(suite ? { suite } : {}),
     command, outcome, completeness, revision, category,
+    ...(source && { source }),
     code: string(raw.code, 'code', /^[a-z0-9-]+$/),
     ...(executed !== undefined ? { executed } : {}), ...(passed !== undefined ? { passed } : {}),
     ...(failed !== undefined ? { failed } : {}),

@@ -116,6 +116,72 @@ may access that token. This is convenient, not credential isolation. Use only
 trusted reviewed sources, grant no unnecessary permissions, and use separate
 commands/jobs below when you need a narrower model token.
 
+## Running after another workflow
+
+This lint-only example evaluates the test merge of a same-repository PR after
+its `CI` workflow succeeds. Install the receiving workflow on the default
+branch. Replace `CI` and `.github/workflows/ci.yml` with the source workflow's
+name and exact path. Configure `reviewed-evals` as a protected environment
+with required reviewers; simply naming an environment does not require approval.
+
+```yaml
+name: Evals after CI
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+permissions:
+  contents: read
+  actions: read
+  pull-requests: read
+
+jobs:
+  lint:
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.pull_requests[0].number &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    environment: reviewed-evals
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: refs/pull/${{ github.event.workflow_run.pull_requests[0].number }}/merge
+          persist-credentials: false
+      - uses: github/evals-action@v0
+        with:
+          command: lint
+          source-workflow: .github/workflows/ci.yml
+          working-directory: evals
+```
+
+Before execution, the Action checks the triggering run and its latest successful
+attempt against GitHub, verifies the open PR's head and target branch, and requires
+the checkout to be GitHub's current signed test merge of the PR head and
+independently fetched target branch tip, with that tip equal to or descended from the trigger's PR base
+snapshot. GitHub's pending mergeability calculation is retried briefly;
+missing or ambiguous PR associations and stale merges fail closed. For a successful default-branch
+push from the configured workflow, check out `github.event.workflow_run.head_sha`
+instead. That source workflow must declare a nonempty `push.branches` or
+`push.branches-ignore` filter and no `push.tags` or `push.tags-ignore` filter.
+Both execution and reporting read this configuration at the source head with
+`contents: read`; unfiltered or tag-capable triggers cannot prove that a short
+ref name identifies a branch rather than a same-named tag.
+Use the same `source-workflow` for a separate `report` job; it verifies
+the recorded source attempt, even after a source workflow rerun, and that a
+recorded PR revision is GitHub's signed test merge of
+the verified head into a base at or after the trigger's PR base snapshot,
+using the triggering event's PR association, without requiring the live run
+association, PR or target branch to remain unchanged. It needs no candidate
+checkout or PR-write permission.
+Results appear in the job summary and artifacts, not a PR comment.
+
+Review the candidate before approving the job. Lint can load project code;
+approval does not sandbox it. For paid evaluation, explicitly grant only the
+model permissions needed by the execution job and keep the reporter separate.
+
 ## Advanced: separate jobs and permissions
 
 The **same Action** can be used in separate jobs. There is no custom verdict
@@ -215,7 +281,7 @@ as well. Missing digests, expired artifacts, and multiple matches for the same
 command fail rather than selecting an arbitrary result.
 
 Do not give the run job PR-write permission if you want isolation. Explicit
-`run` does not consume the automatic `github-token`; pass `copilot-token` or
+`run` does not use the automatic `github-token` for model execution; pass `copilot-token` or
 name advanced credentials explicitly. `report` uses its own automatic job
 token, or an explicit `report-token` override.
 
@@ -249,8 +315,16 @@ Providing the primary ID/digest pair bypasses discovery entirely; it reports
 only that artifact and any explicitly supplied lint companion, preserving
 existing workflows without requiring `actions: read`. Alternatively, supply
 only the lint ID/digest pair to override lint while discovering run evidence.
-Overrides still undergo digest and repository/revision/run/attempt checks.
+Overrides still undergo digest and repository/run/attempt checks. Each known
+checkout revision must match `GITHUB_SHA` on ordinary events or pass
+`workflow_run` source verification. Combined reports must also agree on checkout
+revision.
 Artifacts uploaded by older Action versions require explicit IDs/digests.
+An unknown checkout revision can preserve a pre-execution error, but cannot
+carry native groups, engine/run identity, or nonzero execution/verdict counts.
+Partial native results still require a known, verified checkout revision.
+An imported `not-run` outcome, including an empty selection, also requires a
+verified checkout revision.
 
 ### Baseline vs. Candidate PR comparison
 
@@ -290,6 +364,10 @@ are shown when both arms share the same selection and per-eval trial counts.
 You can also pass `baseline-artifact-id` and `baseline-artifact-digest`
 explicitly instead of discovering the baseline artifact by `baseline-report-id`
 (matching `baseline-report-id`, or `<report-id>-baseline` when omitted).
+If a baseline fails before its checkout revision is known, its authenticated
+error and artifact link are preserved separately in the job summary. The
+candidate is reported without a comparison; malformed or mismatched baseline
+artifacts still fail verification.
 
 ## Commands
 
@@ -298,7 +376,7 @@ explicitly instead of discovering the baseline artifact by `baseline-report-id`
 | Omitted / `all` | Validate inputs, lint, run after successful lint, publish evidence, and update the PR comment. |
 | `lint` | Native whole-project lint. No selector or model credentials needed. Publishes a summary and artifact, without commenting. |
 | `run` | Native `vally eval --require-pass --output=jsonl ...`. Requires a suite, eval paths or tags. Publishes a summary and artifact, without commenting. |
-| `report` | Verify structured artifacts and write the report to the job summary. On pull requests, also update the sticky comment; on push and manual dispatch, no PR APIs are called. Never installs Vally or runs a model. |
+| `report` | Verify structured artifacts and write the report to the job summary. Only `pull_request` updates the sticky comment. Never installs Vally or runs a model. |
 | `plan` | Reserved and unsupported; fails explicitly, never runs an eval. |
 
 Native arguments are separate argv values, never interpolated shell commands.
@@ -318,6 +396,7 @@ explicit lint rejects execution overrides.
 | `eval-paths` | Newline-separated literal paths for all/run. Spaces are preserved. No shell expansion. |
 | `tags` | Newline-separated native filters for all/run, e.g. `cost=free` or `flaky!=yes`. |
 | `github-token` | Defaults to `${{ github.token }}`. Used for model auth and PR reporting in all; artifact discovery and PR commenting in report; not forwarded in explicit lint/run. Discovery requires `actions: read`. |
+| `source-workflow` | Required only for `workflow_run`, including `report`: the literal source workflow path, e.g. `.github/workflows/ci.yml`. Provenance checks use `github-token` and require `actions: read` and `contents: read`; PR execution also needs `pull-requests: read`. PR reporting validates the recorded GitHub test merge and base lineage; push sources require branch-only triggers at the source head. |
 | `copilot-token` | Optional explicit model token. Overrides automatic model auth in all; supports workflow-token auth in explicit run. |
 | `credential-env` | Advanced evaluator credential variable names, one per line, for BYOK/custom providers. Supplying these disables automatic model-token injection in all. Never put values here. Cannot list `COPILOT_GITHUB_TOKEN` with `copilot-token`. |
 | `report-token` | Optional bot/App comment token override for all/report. Discovery uses `github-token`, falling back to this token if absent. Human/PAT reporters are refused. Not valid on explicit lint/run. |
@@ -375,11 +454,24 @@ owned process group; hard job cancellation may prevent artifacts/comments.
 ## Trust and authentication
 
 Use trusted reviewed evals and select your own triggers/approval policy.
-Fork PRs and `pull_request_target` are excluded before acquisition. Native lint
+Fork `pull_request` events and `pull_request_target` are excluded before acquisition. Native lint
 can load executable plugins; run can invoke setup scripts, graders, providers
 and model tools. Environment filtering is not an OS sandbox. The Action
-verifies checkout revision before execution, but this does not prove that
-workflow preparation left every working file unchanged.
+records the checkout HEAD and checks that it remains unchanged before execution,
+but this does not prove that workflow preparation left every working file unchanged.
+
+For `push`, `pull_request` and `workflow_dispatch`, checkout HEAD must match
+`GITHUB_SHA`. The only other supported trigger is the verified default-branch
+`workflow_run` described above. Its reports distinguish the trusted workflow
+revision from the evaluated commit and identify the source workflow, run,
+attempt, head and (for PR sources) PR number. An artifact cannot select a SHA;
+a recorded PR revision must be GitHub's signed test merge of the verified head.
+For `pull_request` events, PR comment publication additionally requires the
+reported checkout revision to match the current PR head or merge revision.
+Configure protected environment approvals and minimum job permissions, including
+`copilot-requests: write` for workflow-token model use and `actions: read` for
+artifact discovery. Executing untrusted code can expose credentials and network
+access even after approval; use isolated jobs and trusted inputs.
 
 All mode deliberately shares the job token between Copilot and PR reporting.
 The Action cannot remove a token's permissions. Separate jobs are an optional
@@ -441,11 +533,17 @@ mutually exclusive. Separate reporting jobs must use the same concurrency group.
 Report mode discovers artifacts using the authenticated current-run listing
 and its SHA-256 digests, or uses explicit ID/digest pairs. It downloads the
 selected artifacts itself, verifies digests and current
-repository/revision/run/attempt identity, and accepts only a bounded
-`report.json`. A companion must be successful lint from the same run/revision,
-but it can originate in a separate lint job. On push and `workflow_dispatch`,
-report mode writes the verified report to the job summary without looking up a
-pull request or calling comment APIs.
+repository/run/attempt identity, and accepts only a bounded
+`report.json`. Each known artifact revision must match `GITHUB_SHA` on ordinary
+events or pass `workflow_run` source verification. Unknown-revision
+pre-execution errors without native evidence can be summarized separately.
+A companion must be successful lint from the same run/revision,
+but it can originate in a separate lint job. On events other than `pull_request`,
+report mode writes the verified report to the job summary without calling
+comment APIs. PR-sourced execution verifies the live PR and target tip; report
+mode verifies the source run, GitHub's signed test merge of the verified head,
+and that its base descends from the trigger's PR base snapshot, without
+depending on current PR state.
 
 ## Example skill and eval
 
