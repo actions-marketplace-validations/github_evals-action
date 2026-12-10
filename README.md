@@ -93,7 +93,7 @@ version instead, add `vally-version`, for example:
 with:
   working-directory: evals
   suite: smoke
-  vally-version: '0.21.0' # Optional; omit for latest stable
+  vally-version: '0.22.0' # Optional; omit for latest stable
 ```
 
 The Action version (`@v0` or an exact tag such as `@v0.2.0`) and Vally version are independent. Selecting a
@@ -424,7 +424,7 @@ failure also fails the Action without rewriting its native outcome output.
 Lint success is `validated`, not an eval pass. A fully evidenced empty run with
 exit zero warns and reports `not-run`: nonblocking but **not a pass**. Ambiguous
 empty discovery with nonzero exit or missing JSONL remains an error. Ungraded
-trials and weighted thresholds retain Vally's native semantics.
+trials and native verdict rules retain Vally's native semantics.
 A passing check doesn't guarantee the AI will get it right every time.
 
 | Output | Meaning |
@@ -587,7 +587,7 @@ dependencies can still change between jobs according to upstream ranges.
 Both modes trust npm and the upstream dependency graph; recorded digests are
 provenance, not a claim that the graph was reviewed with the Action.
 
-The development dependency remains pinned to Vally 0.21.0 for deterministic,
+The development dependency remains pinned to Vally 0.22.0 for deterministic,
 model-free CLI contract tests. It is a test fixture, not a runtime allowlist.
 
 Bundled dependencies are listed in
